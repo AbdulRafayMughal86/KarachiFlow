@@ -274,8 +274,8 @@ def merge_telemetry(network_df: pd.DataFrame, snapshot_df: pd.DataFrame) -> pd.D
     lanes = merged["lanes"].values
     widths = np.full(len(merged), 1.0, dtype=np.float32)
     active_mask = cars > 0
-    widths[active_mask] = np.clip(1.5 + lanes[active_mask] * 0.35 + density[active_mask] * 2.0, 1.8, 4.0)
-    widths[is_gridlock] = np.clip(widths[is_gridlock] + 1.2, 2.8, 5.0)
+    widths[active_mask] = np.clip(1.6 + lanes[active_mask] * 0.55 + density[active_mask] * 3.5, 1.8, 6.5)
+    widths[is_gridlock] = np.clip(widths[is_gridlock] + 1.2, 3.0, 7.5)
     merged["line_width"] = widths
 
     return merged
@@ -466,30 +466,28 @@ def build_traffic_deck(
 
     # Optional uniform width override
     if not scale_widths and not render_df.empty:
-        render_df["line_width"] = 1.8
+        render_df["line_width"] = 1.2
 
     # Column pruning: Drop all unused attributes before PyDeck serialization
     if not render_df.empty:
         active_cols = [c for c in LINE_LAYER_COLUMNS if c in render_df.columns]
         render_df = render_df[active_cols].copy()
 
-    # 1. Base layer: Origin / Destination zone bounding polygon layer
+    # 1. Base layer: Origin / Destination zone bounding outlines (PathLayer avoids filled-polygon blobs)
     if show_zones:
         zone_polygons = build_zone_polygons(metadata)
         if zone_polygons:
             zones_df = pd.DataFrame(zone_polygons)
             zone_layer = pdk.Layer(
-                "PolygonLayer",
+                "PathLayer",
                 data=zones_df,
                 id="od-zones-polygons",
-                get_polygon="polygon",
-                get_fill_color=[0, 0, 0, 0],
-                get_line_color="color",
-                get_line_width=1.5,
-                line_width_units="pixels",
-                stroked=True,
-                filled=False,
-                extruded=False,
+                get_path="polygon",
+                get_color="color",
+                get_width=2.0,
+                width_units=pdk.types.String("pixels"),
+                width_min_pixels=1.5,
+                width_max_pixels=3.0,
                 pickable=False,
             )
             layers.append(zone_layer)
@@ -504,9 +502,9 @@ def build_traffic_deck(
             get_target_position=["end_lon", "end_lat"],
             get_color="color",
             get_width="line_width",
-            width_units="pixels",
+            width_units=pdk.types.String("pixels"),
             width_min_pixels=1.0,
-            width_max_pixels=5.0,
+            width_max_pixels=8.0,
             pickable=True,
             auto_highlight=True,
             highlight_color=[255, 255, 255, 180],
@@ -530,7 +528,7 @@ def build_traffic_deck(
                 get_target_position=["end_lon", "end_lat"],
                 get_color=COLOR_DEADLOCK,
                 get_width=5.5,
-                width_units="pixels",
+                width_units=pdk.types.String("pixels"),
                 width_min_pixels=3.0,
                 width_max_pixels=8.0,
                 pickable=True,

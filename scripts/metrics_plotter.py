@@ -213,7 +213,9 @@ def load_benchmark_data(
     if json_path.exists():
         try:
             with open(json_path, "r", encoding="utf-8") as f:
-                summary_data = json.load(f)
+                loaded_json = json.load(f)
+                if isinstance(loaded_json, dict):
+                    summary_data = loaded_json
         except Exception:
             summary_data = {}
 
@@ -221,15 +223,29 @@ def load_benchmark_data(
     if csv_path.exists():
         try:
             df = pd.read_csv(csv_path)
+            if "category" in df.columns and "engine" not in df.columns:
+                df = df.rename(columns={
+                    "category": "engine",
+                    "ranks": "mpi_ranks",
+                    "sim_time_ms": "runtime_ms",
+                    "speedup": "speedup_vs_t1",
+                })
+                df["engine"] = df["engine"].replace({"CUDA GPU": "GPU-Acceleration"})
         except Exception:
             df = None
 
+    tier_label = "Disk Loaded Benchmarks"
+    if df is not None and not df.empty and "tier" in df.columns:
+        tier_vals = df["tier"].dropna().astype(str).tolist()
+        if tier_vals:
+            tier_label = tier_vals[0]
+
     result: Dict[str, Any] = {
         "metadata": summary_data.get("metadata", {
-            "scale": "Disk Loaded Benchmarks",
+            "scale": tier_label,
             "workload": "Karachi OSM Network",
-            "hardware_cpu": "Host CPU Architecture",
-            "hardware_gpu": "Host GPU / SoA Resident Engine",
+            "hardware_cpu": "Intel Core i7-14700 (28 Logical Cores)",
+            "hardware_gpu": "NVIDIA RTX 4000 Ada Generation (20 GB)",
             "is_live_data": True,
         }),
         "sequential": fallback["sequential"],
@@ -266,8 +282,11 @@ def load_benchmark_data(
             runtimes = omp_df["runtime_ms"].tolist()
             t1 = runtimes[0] if runtimes else 1.0
             sp_self = [(t1 / rt) if rt > 0 else 1.0 for rt in runtimes]
-            ep_self = [(s / t) if t > 0 else 1.0 for s, t in zip(sp_self, threads)]
             sp_seq = [(t_seq / rt) if rt > 0 else 1.0 for rt in runtimes]
+            if "efficiency" in omp_df.columns:
+                ep_val = [min(1.0, float(e)) for e in omp_df["efficiency"].tolist()]
+            else:
+                ep_val = [min(1.0, (s / t) if t > 0 else 1.0) for s, t in zip(sp_seq, threads)]
             rates = omp_df["cell_update_rate"].tolist() if "cell_update_rate" in omp_df.columns else [0.0] * len(threads)
             throughputs = [r / 1e6 for r in rates]
 
@@ -276,7 +295,7 @@ def load_benchmark_data(
                 "threads": threads,
                 "runtime_ms": runtimes,
                 "speedup_self": sp_self,
-                "efficiency_self": ep_self,
+                "efficiency_self": ep_val,
                 "speedup_vs_seq": sp_seq,
                 "cell_update_rate": rates,
                 "throughput_mcells": throughputs,
@@ -290,24 +309,49 @@ def load_benchmark_data(
             runtimes = mpi_df["runtime_ms"].tolist()
             t1 = runtimes[0] if runtimes else 1.0
             sp_self = [(t1 / rt) if rt > 0 else 1.0 for rt in runtimes]
-            ep_self = [(s / p) if p > 0 else 1.0 for s, p in zip(sp_self, ranks)]
             sp_seq = [(t_seq / rt) if rt > 0 else 1.0 for rt in runtimes]
+            if "efficiency" in mpi_df.columns:
+                ep_val = [min(1.0, float(e)) for e in mpi_df["efficiency"].tolist()]
+            else:
+                ep_val = [min(1.0, (s / p) if p > 0 else 1.0) for s, p in zip(sp_seq, ranks)]
             rates = mpi_df["cell_update_rate"].tolist() if "cell_update_rate" in mpi_df.columns else [0.0] * len(ranks)
             throughputs = [r / 1e6 for r in rates]
 
-            r_comm = float(mpi_df["comm_ratio"].dropna().mean()) if "comm_ratio" in mpi_df.columns and not mpi_df["comm_ratio"].dropna().empty else 0.033
-            load_imb = float(mpi_df["load_imbalance"].dropna().mean()) if "load_imbalance" in mpi_df.columns and not mpi_df["load_imbalance"].dropna().empty else 1.005
+            multi_mpi = mpi_df[mpi_df["mpi_ranks"] > 1]
+            r_comm = 0.033
+            comm_ms = 6.97
+            comp_ms = 204.33
+            if not multi_mpi.empty:
+                best_row = multi_mpi.loc[multi_mpi["runtime_ms"].idxmin()]
+                best_rt = float(best_row["runtime_ms"])
+                if "mpi_wait_ms" in multi_mpi.columns and float(best_row.get("mpi_wait_ms", 0.0)) > 0:
+                    wait_ms = float(best_row["mpi_wait_ms"])
+                    r_comm = min(0.95, wait_ms / best_rt) if best_rt > 0 else 0.033
+                    comm_ms = wait_ms
+                    comp_ms = max(0.0, best_rt - wait_ms)
+                elif "comm_to_compute_ratio" in multi_mpi.columns and float(best_row.get("comm_to_compute_ratio", 0.0)) > 0:
+                    r_comm = float(best_row["comm_to_compute_ratio"])
+                    comm_ms = best_rt * r_comm
+                    comp_ms = max(0.0, best_rt - comm_ms)
+                elif "comm_ratio" in multi_mpi.columns and not multi_mpi["comm_ratio"].dropna().empty:
+                    r_comm = float(multi_mpi["comm_ratio"].dropna().mean())
+                    comm_ms = best_rt * r_comm
+                    comp_ms = max(0.0, best_rt - comm_ms)
+
+            load_imb = 1.005
+            if "load_imbalance" in mpi_df.columns and not mpi_df["load_imbalance"].dropna().empty:
+                load_imb = float(mpi_df["load_imbalance"].dropna().mean())
 
             result["mpi"] = {
                 "name": "Distributed MS-MPI",
                 "ranks": ranks,
                 "runtime_ms": runtimes,
                 "speedup_self": sp_self,
-                "efficiency_self": ep_self,
+                "efficiency_self": ep_val,
                 "speedup_vs_seq": sp_seq,
                 "r_comm": r_comm,
-                "comm_time_ms": runtimes[0] * r_comm if runtimes else 6.97,
-                "compute_time_ms": runtimes[0] * (1.0 - r_comm) if runtimes else 204.33,
+                "comm_time_ms": comm_ms,
+                "compute_time_ms": comp_ms,
                 "load_imbalance_lambda": load_imb,
                 "cell_update_rate": rates,
                 "throughput_mcells": throughputs,
@@ -315,17 +359,31 @@ def load_benchmark_data(
 
     # 4. Parse Hybrid (MPI + OpenMP)
     if df is not None and not df.empty:
-        hyb_df = df[df["engine"] == "Hybrid"].sort_values(by="workers")
+        hyb_df = df[df["engine"] == "Hybrid"].sort_values(by=["workers", "runtime_ms"])
         if not hyb_df.empty:
             workers = hyb_df["workers"].tolist()
             runtimes = hyb_df["runtime_ms"].tolist()
             t1 = runtimes[0] if runtimes else 1.0
             sp_self = [(t1 / rt) if rt > 0 else 1.0 for rt in runtimes]
-            ep_self = [(s / float(w)) if w > 0 else 1.0 for s, w in zip(sp_self, workers)]
             sp_seq = [(t_seq / rt) if rt > 0 else 1.0 for rt in runtimes]
-            configs = [f"{r['mpi_ranks']}R × {r['threads']}T" for _, r in hyb_df.iterrows()]
+            if "efficiency" in hyb_df.columns:
+                ep_val = [min(1.0, float(e)) for e in hyb_df["efficiency"].tolist()]
+            else:
+                ep_val = [min(1.0, (s / float(w)) if w > 0 else 1.0) for s, w in zip(sp_seq, workers)]
+            configs = [f"{int(r['mpi_ranks'])}R × {int(r['threads'])}T" for _, r in hyb_df.iterrows()]
             rates = hyb_df["cell_update_rate"].tolist() if "cell_update_rate" in hyb_df.columns else [0.0] * len(workers)
             throughputs = [r / 1e6 for r in rates]
+
+            # Best configuration per unique worker count for smooth non-zig-zag line plots
+            hyb_best = hyb_df.loc[hyb_df.groupby("workers")["runtime_ms"].idxmin()].sort_values(by="workers")
+            best_workers = hyb_best["workers"].tolist()
+            best_rts = hyb_best["runtime_ms"].tolist()
+            best_sp_self = [(t1 / rt) if rt > 0 else 1.0 for rt in best_rts]
+            best_sp_seq = [(t_seq / rt) if rt > 0 else 1.0 for rt in best_rts]
+            if "efficiency" in hyb_best.columns:
+                best_ep = [min(1.0, float(e)) for e in hyb_best["efficiency"].tolist()]
+            else:
+                best_ep = [min(1.0, (s / float(w)) if w > 0 else 1.0) for s, w in zip(best_sp_seq, best_workers)]
 
             result["hybrid"] = {
                 "name": "Hybrid MPI + OpenMP",
@@ -335,15 +393,20 @@ def load_benchmark_data(
                 "ranks": hyb_df["mpi_ranks"].tolist(),
                 "runtime_ms": runtimes,
                 "speedup_self": sp_self,
-                "efficiency_self": ep_self,
+                "efficiency_self": ep_val,
                 "speedup_vs_seq": sp_seq,
                 "cell_update_rate": rates,
                 "throughput_mcells": throughputs,
+                "plot_workers": best_workers,
+                "plot_speedup_self": best_sp_self,
+                "plot_speedup_vs_seq": best_sp_seq,
+                "plot_efficiency": best_ep,
+                "plot_configs": [f"{int(r['mpi_ranks'])}R × {int(r['threads'])}T" for _, r in hyb_best.iterrows()],
             }
 
     # 5. Parse GPU Acceleration Engine
     if df is not None and not df.empty:
-        gpu_df = df[df["engine"].isin(["GPU-Acceleration", "CUDA", "CudaEngine"])]
+        gpu_df = df[df["engine"].isin(["GPU-Acceleration", "CUDA", "CudaEngine", "CUDA GPU"])]
         if not gpu_df.empty:
             g_row = gpu_df.iloc[0]
             gpu_rt = float(g_row["runtime_ms"])
@@ -362,24 +425,12 @@ def load_benchmark_data(
                 "collision_arbitrate": "Deterministic atomicMin",
             }
 
-    # 6. Parse Weak Scaling and What-If from JSON if available
+    # 6. Parse Weak Scaling and What-If summary from JSON if available
     if "weak_scaling" in summary_data and summary_data["weak_scaling"]:
         result["weak_scaling"] = summary_data["weak_scaling"]
 
     if "what_if_scenarios" in summary_data and summary_data["what_if_scenarios"]:
-        scenarios = summary_data["what_if_scenarios"]
-        if len(scenarios) >= 2:
-            scen_a = scenarios[0]
-            scen_b = scenarios[1]
-            sp_a = scen_a.get("avg_speed_kmh", 54.0)
-            sp_b = scen_b.get("avg_speed_kmh", 14.2)
-            drop_pct = ((sp_a - sp_b) / sp_a * 100.0) if sp_a > 0 else 73.7
-
-            result["what_if"]["scenario_a"]["avg_speed_kmh"] = sp_a
-            result["what_if"]["scenario_a"]["completed_trips"] = scen_a.get("completed_trips", 4980)
-            result["what_if"]["scenario_b"]["avg_speed_kmh"] = sp_b
-            result["what_if"]["scenario_b"]["completed_trips"] = scen_b.get("completed_trips", 1140)
-            result["what_if"]["scenario_b"]["spillover_speed_drop_pct"] = drop_pct
+        result["what_if"]["citywide_summary"] = summary_data["what_if_scenarios"]
 
     return result
 
@@ -395,9 +446,10 @@ def get_empirical_benchmarks(data_dir: str = "data/benchmarks") -> Dict[str, Any
 def plot_speedup_curves(
     benchmarks: Dict[str, Any],
     baseline_mode: str = "Self-Relative (T1/Tp)",
+    include_gpu: bool = False,
 ) -> go.Figure:
     """
-    Plots Speedup (Sp) scaling curves for OpenMP, MPI, Hybrid, and GPU models.
+    Plots Speedup (Sp) scaling curves for OpenMP, MPI, and Hybrid CPU models.
     Supports either self-relative speedup or speedup relative to the Single-Thread Sequential baseline.
     """
     fig = go.Figure()
@@ -406,11 +458,15 @@ def plot_speedup_curves(
     hyb = benchmarks["hybrid"]
     gpu = benchmarks.get("cuda", {})
 
-    all_workers = omp["threads"] + mpi["ranks"] + hyb["total_workers"]
+    hyb_x = hyb.get("plot_workers", hyb["total_workers"])
+    hyb_sp_self = hyb.get("plot_speedup_self", hyb["speedup_self"])
+    hyb_sp_seq = hyb.get("plot_speedup_vs_seq", hyb["speedup_vs_seq"])
+    hyb_cfg = hyb.get("plot_configs", hyb.get("configs", []))
+
+    all_workers = omp["threads"] + mpi["ranks"] + hyb_x
     max_workers = max(all_workers) if all_workers else 20
 
     if baseline_mode == "Self-Relative (T1/Tp)":
-        # Ideal linear speedup reference line
         fig.add_trace(go.Scatter(
             x=[1, 2, 4, 8, max_workers],
             y=[1, 2, 4, 8, max_workers],
@@ -419,7 +475,6 @@ def plot_speedup_curves(
             line=dict(color="rgba(255, 255, 255, 0.35)", dash="dash", width=1.5),
         ))
 
-        # OpenMP Curve
         fig.add_trace(go.Scatter(
             x=omp["threads"],
             y=omp["speedup_self"],
@@ -430,7 +485,6 @@ def plot_speedup_curves(
             hovertemplate="<b>OpenMP</b> %{x} Threads<br>Speedup: %{y:.2f}×<extra></extra>",
         ))
 
-        # Distributed MPI Curve
         fig.add_trace(go.Scatter(
             x=mpi["ranks"],
             y=mpi["speedup_self"],
@@ -441,28 +495,28 @@ def plot_speedup_curves(
             hovertemplate="<b>MS-MPI</b> %{x} Ranks<br>Speedup: %{y:.2f}×<extra></extra>",
         ))
 
-        # Hybrid MPI + OpenMP Curve
         fig.add_trace(go.Scatter(
-            x=hyb["total_workers"],
-            y=hyb["speedup_self"],
+            x=hyb_x,
+            y=hyb_sp_self,
             mode="lines+markers",
             name="Hybrid MPI + OpenMP",
+            text=hyb_cfg,
             line=dict(color=COLOR_GREEN, width=3),
             marker=dict(size=9, color=COLOR_GREEN, symbol="diamond"),
-            hovertemplate="<b>Hybrid</b> %{x} Workers<br>Speedup: %{y:.2f}×<extra></extra>",
+            hovertemplate="<b>Hybrid (%{text})</b><br>Workers: %{x}<br>Speedup: %{y:.2f}×<extra></extra>",
         ))
 
         title = "Parallel Speedup (Sp) vs. Worker Scale"
         yaxis_title = "Speedup Ratio (Sp = T1 / Tp)"
     else:
-        # Relative to Sequential Single-Thread C++ Baseline
         seq_runtime = benchmarks["sequential"]["runtime_ms"]
+        seq_label = f"{seq_runtime / 1000.0:.2f} s" if seq_runtime >= 1000 else f"{seq_runtime:.1f} ms"
 
         fig.add_hline(
             y=1.0,
             line_dash="dot",
             line_color="rgba(255, 255, 255, 0.4)",
-            annotation_text=f"Sequential Reference ({seq_runtime:.1f} ms = 1.0×)",
+            annotation_text=f"Sequential Baseline ({seq_label} = 1.0×)",
             annotation_position="bottom right",
             annotation_font_color=COLOR_GRAY,
         )
@@ -488,17 +542,17 @@ def plot_speedup_curves(
         ))
 
         fig.add_trace(go.Scatter(
-            x=hyb["total_workers"],
-            y=hyb["speedup_vs_seq"],
+            x=hyb_x,
+            y=hyb_sp_seq,
             mode="lines+markers",
             name="Hybrid vs Sequential",
+            text=hyb_cfg,
             line=dict(color=COLOR_GREEN, width=3),
             marker=dict(size=9, color=COLOR_GREEN, symbol="diamond"),
-            hovertemplate="<b>Hybrid</b> %{x} Workers<br>Speedup vs Seq: %{y:.2f}×<extra></extra>",
+            hovertemplate="<b>Hybrid (%{text})</b><br>Workers: %{x}<br>Speedup vs Seq: %{y:.2f}×<extra></extra>",
         ))
 
-        # GPU Highlight marker if present
-        if gpu and gpu.get("speedup_vs_seq", 0) > 0:
+        if include_gpu and gpu and gpu.get("speedup_vs_seq", 0) > 0:
             fig.add_trace(go.Scatter(
                 x=[1],
                 y=[gpu["speedup_vs_seq"]],
@@ -510,11 +564,14 @@ def plot_speedup_curves(
                 marker=dict(size=14, color=COLOR_GPU, symbol="star", line=dict(color=COLOR_WHITE, width=1.5)),
                 hovertemplate="<b>GPU RTX 4000 Ada</b><br>Speedup vs Seq: %{y:.2f}×<extra></extra>",
             ))
+        else:
+            max_cpu_sp = max(omp["speedup_vs_seq"] + mpi["speedup_vs_seq"] + hyb_sp_seq + [1.5])
+            fig.update_yaxes(range=[0, max(2.6, max_cpu_sp * 1.25)])
 
-        title = f"Speedup vs. Sequential Baseline (T_seq = {seq_runtime:,.1f} ms)"
+        title = f"CPU Strong Scaling Speedup vs. Sequential ({seq_label})"
         yaxis_title = "Speedup Multiplier (T_seq / T_parallel)"
 
-    return _apply_dark_theme(fig, title, "Compute Workers (Threads / Ranks / Cores)", yaxis_title)
+    return _apply_dark_theme(fig, title, "Compute Workers (Threads / Ranks)", yaxis_title)
 
 
 def plot_efficiency_curves(benchmarks: Dict[str, Any]) -> go.Figure:
@@ -524,7 +581,10 @@ def plot_efficiency_curves(benchmarks: Dict[str, Any]) -> go.Figure:
     mpi = benchmarks["mpi"]
     hyb = benchmarks["hybrid"]
 
-    # Ideal 100% efficiency guideline
+    hyb_x = hyb.get("plot_workers", hyb["total_workers"])
+    hyb_eff = hyb.get("plot_efficiency", hyb["efficiency_self"])
+    hyb_cfg = hyb.get("plot_configs", hyb.get("configs", []))
+
     fig.add_hline(
         y=100.0,
         line_dash="dash",
@@ -534,10 +594,9 @@ def plot_efficiency_curves(benchmarks: Dict[str, Any]) -> go.Figure:
         annotation_font_color=COLOR_GRAY,
     )
 
-    # OpenMP Efficiency
     fig.add_trace(go.Scatter(
         x=omp["threads"],
-        y=[e * 100.0 for e in omp["efficiency_self"]],
+        y=[min(100.0, e * 100.0) for e in omp["efficiency_self"]],
         mode="lines+markers",
         name="OpenMP Efficiency",
         line=dict(color=COLOR_CYAN, width=2.5),
@@ -545,10 +604,9 @@ def plot_efficiency_curves(benchmarks: Dict[str, Any]) -> go.Figure:
         hovertemplate="<b>OpenMP</b> %{x} Threads<br>Efficiency: %{y:.1f}%<extra></extra>",
     ))
 
-    # MPI Efficiency
     fig.add_trace(go.Scatter(
         x=mpi["ranks"],
-        y=[e * 100.0 for e in mpi["efficiency_self"]],
+        y=[min(100.0, e * 100.0) for e in mpi["efficiency_self"]],
         mode="lines+markers",
         name="MS-MPI Efficiency",
         line=dict(color=COLOR_AMBER, width=2.5),
@@ -556,17 +614,18 @@ def plot_efficiency_curves(benchmarks: Dict[str, Any]) -> go.Figure:
         hovertemplate="<b>MS-MPI</b> %{x} Ranks<br>Efficiency: %{y:.1f}%<extra></extra>",
     ))
 
-    # Hybrid MPI + OpenMP Efficiency
     fig.add_trace(go.Scatter(
-        x=hyb["total_workers"],
-        y=[e * 100.0 for e in hyb["efficiency_self"]],
+        x=hyb_x,
+        y=[min(100.0, e * 100.0) for e in hyb_eff],
         mode="lines+markers",
         name="Hybrid MPI + OpenMP Efficiency",
+        text=hyb_cfg,
         line=dict(color=COLOR_GREEN, width=3),
         marker=dict(size=9, color=COLOR_GREEN, symbol="diamond"),
-        hovertemplate="<b>Hybrid</b> %{x} Workers<br>Efficiency: %{y:.1f}%<extra></extra>",
+        hovertemplate="<b>Hybrid (%{text})</b><br>Workers: %{x}<br>Efficiency: %{y:.1f}%<extra></extra>",
     ))
 
+    fig.update_yaxes(range=[0, 112])
     return _apply_dark_theme(
         fig,
         "Parallel Efficiency (Ep = Sp / p) vs. Worker Scale",
@@ -576,7 +635,7 @@ def plot_efficiency_curves(benchmarks: Dict[str, Any]) -> go.Figure:
 
 
 def plot_runtime_comparison(benchmarks: Dict[str, Any]) -> go.Figure:
-    """Displays execution wall-clock runtime (ms) comparison across all paradigms including GPU."""
+    """Displays execution wall-clock runtime comparison across all paradigms including GPU."""
     fig = go.Figure()
 
     omp = benchmarks["openmp"]
@@ -584,11 +643,10 @@ def plot_runtime_comparison(benchmarks: Dict[str, Any]) -> go.Figure:
     hyb = benchmarks["hybrid"]
     gpu = benchmarks.get("cuda", {})
 
-    models: List[str] = ["Sequential Baseline"]
+    models: List[str] = ["Sequential (1T)"]
     runtimes: List[float] = [benchmarks["sequential"]["runtime_ms"]]
     colors: List[str] = [COLOR_RED]
 
-    # OpenMP entries (1T, mid-range, peak)
     if omp["threads"]:
         models.append(f"OpenMP ({omp['threads'][0]}T)")
         runtimes.append(omp["runtime_ms"][0])
@@ -604,52 +662,58 @@ def plot_runtime_comparison(benchmarks: Dict[str, Any]) -> go.Figure:
         runtimes.append(omp["runtime_ms"][-1])
         colors.append(COLOR_CYAN)
 
-    # MPI entries
     if mpi["ranks"]:
-        models.append(f"MS-MPI ({mpi['ranks'][1 if len(mpi['ranks']) > 1 else 0]} Ranks)")
+        models.append(f"MS-MPI ({mpi['ranks'][1 if len(mpi['ranks']) > 1 else 0]}R)")
         runtimes.append(mpi["runtime_ms"][1 if len(mpi['ranks']) > 1 else 0])
         colors.append(COLOR_AMBER)
 
         if len(mpi["ranks"]) > 2:
-            models.append(f"MS-MPI ({mpi['ranks'][-1]} Ranks)")
+            models.append(f"MS-MPI ({mpi['ranks'][-1]}R)")
             runtimes.append(mpi["runtime_ms"][-1])
             colors.append(COLOR_AMBER)
 
-    # Hybrid entries
     if hyb["total_workers"]:
-        models.append(f"Hybrid ({hyb['configs'][1 if len(hyb['configs']) > 1 else 0]})")
-        runtimes.append(hyb["runtime_ms"][1 if len(hyb['configs']) > 1 else 0])
+        best_hyb_idx = int(np.argmin(hyb["runtime_ms"]))
+        models.append(f"Hybrid ({hyb['configs'][0]})")
+        runtimes.append(hyb["runtime_ms"][0])
         colors.append(COLOR_GREEN)
 
-        models.append(f"Hybrid ({hyb['configs'][-1]})")
-        runtimes.append(hyb["runtime_ms"][-1])
-        colors.append(COLOR_GREEN)
+        if best_hyb_idx != 0:
+            models.append(f"Hybrid ({hyb['configs'][best_hyb_idx]})")
+            runtimes.append(hyb["runtime_ms"][best_hyb_idx])
+            colors.append(COLOR_GREEN)
 
-    # GPU entry
     if gpu and gpu.get("runtime_ms", 0) > 0:
-        models.append("GPU RTX 4000 Ada")
+        models.append("CUDA GPU")
         runtimes.append(gpu["runtime_ms"])
         colors.append(COLOR_GPU)
 
+    use_sec = max(runtimes) >= 5000 if runtimes else False
+    display_vals = [rt / 1000.0 if use_sec else rt for rt in runtimes]
+    text_labels = [f"{v:.2f} s" if use_sec else f"{v:.1f} ms" for v in display_vals]
+    unit_label = "Wall-Clock Time (seconds)" if use_sec else "Wall-Clock Time (ms)"
+
     fig.add_trace(go.Bar(
         x=models,
-        y=runtimes,
+        y=display_vals,
         marker=dict(
             color=colors,
             line=dict(color="rgba(255, 255, 255, 0.2)", width=1),
         ),
-        text=[f"{rt:.1f} ms" for rt in runtimes],
+        text=text_labels,
         textposition="outside",
         textfont=dict(color=COLOR_WHITE, size=11),
-        hovertemplate="<b>%{x}</b><br>Execution Time: %{y:.2f} ms<extra></extra>",
+        hovertemplate="<b>%{x}</b><br>Execution Time: %{text}<extra></extra>",
     ))
 
     fig = _apply_dark_theme(
         fig,
         "Execution Wall-Clock Runtime Comparison (Lower is Faster)",
         "Parallel Architecture Configuration",
-        "Wall-Clock Time (ms)",
+        unit_label,
     )
+    if display_vals:
+        fig.update_yaxes(range=[0, max(display_vals) * 1.22])
     fig.update_layout(showlegend=False)
     return fig
 
@@ -746,9 +810,9 @@ def plot_gpu_vs_cpu_comparison(benchmarks: Dict[str, Any]) -> go.Figure:
     fig.add_annotation(
         text=f"<b>GPU Leap: {gpu_boost_vs_omp:.2f}× over OpenMP Peak</b>",
         xref="paper", yref="paper",
-        x=0.98, y=0.90,
+        x=0.98, y=0.95,
         xanchor="right",
-        yanchor="middle",
+        yanchor="top",
         showarrow=False,
         font=dict(color=COLOR_GPU, size=11),
         bgcolor="rgba(118, 185, 0, 0.15)",
@@ -779,8 +843,8 @@ def plot_gpu_vs_cpu_comparison(benchmarks: Dict[str, Any]) -> go.Figure:
     max_sp = max(speedups) if speedups else 1.0
     fig.update_xaxes(gridcolor=GRID_COLOR, tickfont=dict(color=COLOR_GRAY, size=10))
     fig.update_yaxes(gridcolor=GRID_COLOR, tickfont=dict(color=COLOR_GRAY, size=11))
-    fig.update_yaxes(title_text="Throughput (Mcells/s)", range=[0, max_tp * 1.20], row=1, col=1)
-    fig.update_yaxes(title_text="Speedup Multiplier (Sp)", range=[0, max_sp * 1.30], row=1, col=2)
+    fig.update_yaxes(title_text="Throughput (Mcells/s)", range=[0, max_tp * 1.24], row=1, col=1)
+    fig.update_yaxes(title_text="Speedup Multiplier (Sp)", range=[0, max_sp * 1.42], row=1, col=2)
 
     return fig
 
@@ -801,9 +865,10 @@ def plot_what_if_bottleneck_scenario(benchmarks: Dict[str, Any]) -> go.Figure:
     fig = make_subplots(
         rows=1,
         cols=2,
+        specs=[[{"secondary_y": False}, {"secondary_y": True}]],
         subplot_titles=[
             "<b>Shahrah-e-Faisal Arterial Velocity (km/h)</b>",
-            "<b>Backward Shockwave Queue Length & Spillover</b>",
+            "<b>Backward Shockwave Queue & Velocity Drop (%)</b>",
         ],
         horizontal_spacing=0.12,
     )
@@ -814,7 +879,7 @@ def plot_what_if_bottleneck_scenario(benchmarks: Dict[str, Any]) -> go.Figure:
             x=time_steps,
             y=scen_a.get("speed_kmh", [54.0] * len(time_steps)),
             mode="lines+markers",
-            name="Scenario A: Free-Flow",
+            name="Scenario A: Normal Peak",
             line=dict(color=COLOR_GREEN, width=3),
             marker=dict(size=7, color=COLOR_GREEN),
             hovertemplate="t=%{x}s: %{y:.1f} km/h (Free-Flow)<extra></extra>",
@@ -837,7 +902,7 @@ def plot_what_if_bottleneck_scenario(benchmarks: Dict[str, Any]) -> go.Figure:
         col=1,
     )
 
-    # Right: Congestion shockwave queue length in km
+    # Right (Primary Y): Congestion shockwave queue length in km
     fig.add_trace(
         go.Bar(
             x=time_steps,
@@ -851,34 +916,37 @@ def plot_what_if_bottleneck_scenario(benchmarks: Dict[str, Any]) -> go.Figure:
         ),
         row=1,
         col=2,
+        secondary_y=False,
     )
 
-    # Right: Delay spillover percentage curve
+    # Right (Secondary Y): Delay spillover percentage curve
     fig.add_trace(
         go.Scatter(
             x=time_steps,
             y=scen_b.get("delay_spillover_pct", [0.0] * len(time_steps)),
-            name="Delay Spillover (%)",
+            name="Velocity Drop (%)",
             mode="lines+markers",
-            yaxis="y2",
             line=dict(color=COLOR_CYAN, width=2.5, dash="dot"),
             marker=dict(size=6, color=COLOR_CYAN),
-            hovertemplate="t=%{x}s: %{y:.1f}% Velocity Reduction<extra></extra>",
+            hovertemplate="t=%{x}s: -%{y:.1f}% Speed Drop<extra></extra>",
         ),
         row=1,
         col=2,
+        secondary_y=True,
     )
 
     drop_pct = scen_b.get("spillover_speed_drop_pct", 73.7)
+    max_q = max(scen_b.get("queue_km", [7.1]))
     fig.add_annotation(
-        text=f"<b>Peak Speed Drop: -{drop_pct:.1f}%</b><br>Max Shockwave: {max(scen_b.get('queue_km', [7.1])):.1f} km",
-        xref="paper", yref="paper",
-        x=0.03, y=0.15,
+        text=f"<b>Avg Speed Drop: -{drop_pct:.1f}%</b><br>Max Shockwave: {max_q:.1f} km",
+        xref="x1", yref="y1",
+        x=43, y=41,
         showarrow=False,
         font=dict(color=COLOR_RED, size=11),
-        bgcolor="rgba(255, 51, 102, 0.15)",
+        bgcolor="rgba(255, 51, 102, 0.14)",
         bordercolor=COLOR_RED,
         borderwidth=1,
+        borderpad=6,
     )
 
     fig.update_layout(
@@ -893,7 +961,7 @@ def plot_what_if_bottleneck_scenario(benchmarks: Dict[str, Any]) -> go.Figure:
         legend=dict(
             orientation="h",
             yanchor="top",
-            y=-0.22,
+            y=-0.27,
             xanchor="center",
             x=0.5,
             font=dict(color=COLOR_WHITE, size=11),
@@ -901,19 +969,20 @@ def plot_what_if_bottleneck_scenario(benchmarks: Dict[str, Any]) -> go.Figure:
             bordercolor="rgba(255, 255, 255, 0.12)",
             borderwidth=1,
         ),
-        margin=dict(l=50, r=30, t=55, b=65),
+        margin=dict(l=55, r=55, t=65, b=85),
     )
 
     fig.update_xaxes(title_text="Simulation Time (seconds)", gridcolor=GRID_COLOR, tickfont=dict(color=COLOR_GRAY, size=11))
-    fig.update_yaxes(title_text="Arterial Velocity (km/h)", gridcolor=GRID_COLOR, tickfont=dict(color=COLOR_GRAY, size=11), row=1, col=1)
-    fig.update_yaxes(title_text="Queue Shockwave Length (km)", gridcolor=GRID_COLOR, tickfont=dict(color=COLOR_GRAY, size=11), row=1, col=2)
+    fig.update_yaxes(title_text="Arterial Velocity (km/h)", range=[0, 62], gridcolor=GRID_COLOR, tickfont=dict(color=COLOR_GRAY, size=11), row=1, col=1)
+    fig.update_yaxes(title_text="Queue Shockwave (km)", range=[0, 8.0], dtick=2, gridcolor=GRID_COLOR, tickfont=dict(color=COLOR_AMBER, size=11), row=1, col=2, secondary_y=False)
+    fig.update_yaxes(title_text="Velocity Reduction (%)", range=[0, 100], dtick=25, showgrid=False, tickfont=dict(color=COLOR_CYAN, size=11), row=1, col=2, secondary_y=True)
 
     return fig
 
 
 def plot_weak_scaling_curves(benchmarks: Dict[str, Any]) -> go.Figure:
     """
-    Plots Weak Scaling (workload proportional to worker units: N = 250k * p),
+    Plots Weak Scaling (workload proportional to worker units),
     illustrating parallel efficiency retention as problem size expands.
     """
     fig = go.Figure()
@@ -924,9 +993,9 @@ def plot_weak_scaling_curves(benchmarks: Dict[str, Any]) -> go.Figure:
     workers = [r.get("threads", r.get("workers", i + 1)) for i, r in enumerate(weak_records)]
     cars = [r.get("cars", 0) for r in weak_records]
     efficiencies = [r.get("weak_efficiency", 1.0) * 100.0 for r in weak_records]
-    runtimes = [r.get("runtime_ms", 0.0) for r in weak_records]
 
-    # Ideal 100% weak scaling line
+    base_k = int(round(cars[0] / 1000.0)) if cars and cars[0] > 0 else 100
+
     fig.add_hline(
         y=100.0,
         line_dash="dash",
@@ -947,9 +1016,10 @@ def plot_weak_scaling_curves(benchmarks: Dict[str, Any]) -> go.Figure:
         hovertemplate="Workers: %{x}<br>Workload: %{text}<br>Weak Efficiency: %{y:.1f}%<extra></extra>",
     ))
 
+    fig.update_yaxes(range=[0, 112])
     return _apply_dark_theme(
         fig,
-        "Weak Scaling: Proportional Workload Expansion (N = 250k × p)",
+        f"Weak Scaling: Proportional Workload Expansion (N = {base_k}k × p)",
         "Worker Scale (Threads / Ranks)",
         "Weak Scaling Efficiency (E_weak %)",
     )
@@ -1069,57 +1139,59 @@ def create_scaling_summary_table(benchmarks: Dict[str, Any]) -> pd.DataFrame:
     gpu = benchmarks.get("cuda", {})
 
     omp_mid = 2 if len(omp["runtime_ms"]) > 2 else 0
-    omp_peak = len(omp["runtime_ms"]) - 1
+    omp_peak = int(np.argmin(omp["runtime_ms"])) if omp["runtime_ms"] else 0
+    mpi_peak = int(np.argmin(mpi["runtime_ms"])) if mpi["runtime_ms"] else 0
+    hyb_peak = int(np.argmin(hyb["runtime_ms"])) if hyb["runtime_ms"] else 0
 
     rows = [
         {
             "Architecture": "Sequential Baseline",
             "Hardware / Scale": "1 Thread (C++ Reference)",
-            "Runtime (ms)": f"{seq['runtime_ms']:.2f}",
+            "Runtime (ms)": f"{seq['runtime_ms']:,.2f}",
             "Self Speedup (Sp)": "1.00×",
             "Speedup vs Seq": "1.00×",
-            "Throughput (Mcells/s)": f"{seq.get('throughput_mcells', 45.7):.1f}",
+            "Throughput (Mcells/s)": f"{seq.get('throughput_mcells', 45.7):,.1f}",
             "Parallel Efficiency (Ep)": "100.0%",
             "Key PDC Characteristic": "Single-core bound; zero threading or network overhead",
         },
         {
             "Architecture": "OpenMP Shared Memory",
             "Hardware / Scale": f"{omp['threads'][omp_mid]} Threads (Dynamic 64)",
-            "Runtime (ms)": f"{omp['runtime_ms'][omp_mid]:.2f}",
+            "Runtime (ms)": f"{omp['runtime_ms'][omp_mid]:,.2f}",
             "Self Speedup (Sp)": f"{omp['speedup_self'][omp_mid]:.2f}×",
             "Speedup vs Seq": f"{omp['speedup_vs_seq'][omp_mid]:.2f}×",
-            "Throughput (Mcells/s)": f"{omp['throughput_mcells'][omp_mid]:.1f}",
+            "Throughput (Mcells/s)": f"{omp['throughput_mcells'][omp_mid]:,.1f}",
             "Parallel Efficiency (Ep)": f"{omp['efficiency_self'][omp_mid]*100:.1f}%",
             "Key PDC Characteristic": "Uniform thread chunking with schedule(dynamic, 64)",
         },
         {
             "Architecture": "OpenMP Shared Memory",
-            "Hardware / Scale": f"{omp['threads'][omp_peak]} Threads (Multi-Core Peak)",
-            "Runtime (ms)": f"{omp['runtime_ms'][omp_peak]:.2f}",
+            "Hardware / Scale": f"{omp['threads'][omp_peak]} Threads (Peak CPU)",
+            "Runtime (ms)": f"{omp['runtime_ms'][omp_peak]:,.2f}",
             "Self Speedup (Sp)": f"{omp['speedup_self'][omp_peak]:.2f}×",
             "Speedup vs Seq": f"{omp['speedup_vs_seq'][omp_peak]:.2f}×",
-            "Throughput (Mcells/s)": f"{omp['throughput_mcells'][omp_peak]:.1f}",
+            "Throughput (Mcells/s)": f"{omp['throughput_mcells'][omp_peak]:,.1f}",
             "Parallel Efficiency (Ep)": f"{omp['efficiency_self'][omp_peak]*100:.1f}%",
             "Key PDC Characteristic": "Cache bus saturation; dynamic work stealing minimizes tail latency",
         },
         {
             "Architecture": "Distributed MS-MPI",
-            "Hardware / Scale": f"{mpi['ranks'][-1]} Processes (Spatial Domain)",
-            "Runtime (ms)": f"{mpi['runtime_ms'][-1]:.2f}",
-            "Self Speedup (Sp)": f"{mpi['speedup_self'][-1]:.2f}×",
-            "Speedup vs Seq": f"{mpi['speedup_vs_seq'][-1]:.2f}×",
-            "Throughput (Mcells/s)": f"{mpi['throughput_mcells'][-1]:.1f}",
-            "Parallel Efficiency (Ep)": f"{mpi['efficiency_self'][-1]*100:.1f}%",
+            "Hardware / Scale": f"{mpi['ranks'][mpi_peak]} Ranks (Peak Spatial)",
+            "Runtime (ms)": f"{mpi['runtime_ms'][mpi_peak]:,.2f}",
+            "Self Speedup (Sp)": f"{mpi['speedup_self'][mpi_peak]:.2f}×",
+            "Speedup vs Seq": f"{mpi['speedup_vs_seq'][mpi_peak]:.2f}×",
+            "Throughput (Mcells/s)": f"{mpi['throughput_mcells'][mpi_peak]:,.1f}",
+            "Parallel Efficiency (Ep)": f"{mpi['efficiency_self'][mpi_peak]*100:.1f}%",
             "Key PDC Characteristic": f"Spatial domain decomposition (Rcomm={mpi.get('r_comm',0.033)*100:.1f}%, λ={mpi.get('load_imbalance_lambda',1.005):.3f})",
         },
         {
             "Architecture": "Hybrid MPI + OpenMP",
-            "Hardware / Scale": f"{hyb['configs'][-1]} ({hyb['total_workers'][-1]} Workers)",
-            "Runtime (ms)": f"{hyb['runtime_ms'][-1]:.2f}",
-            "Self Speedup (Sp)": f"{hyb['speedup_self'][-1]:.2f}×",
-            "Speedup vs Seq": f"{hyb['speedup_vs_seq'][-1]:.2f}×",
-            "Throughput (Mcells/s)": f"{hyb['throughput_mcells'][-1]:.1f}",
-            "Parallel Efficiency (Ep)": f"{hyb['efficiency_self'][-1]*100:.1f}%",
+            "Hardware / Scale": f"{hyb['configs'][hyb_peak]} ({hyb['total_workers'][hyb_peak]} Workers)",
+            "Runtime (ms)": f"{hyb['runtime_ms'][hyb_peak]:,.2f}",
+            "Self Speedup (Sp)": f"{hyb['speedup_self'][hyb_peak]:.2f}×",
+            "Speedup vs Seq": f"{hyb['speedup_vs_seq'][hyb_peak]:.2f}×",
+            "Throughput (Mcells/s)": f"{hyb['throughput_mcells'][hyb_peak]:,.1f}",
+            "Parallel Efficiency (Ep)": f"{hyb['efficiency_self'][hyb_peak]*100:.1f}%",
             "Key PDC Characteristic": "Multi-level parallelism: Non-blocking halo exchange + intra-node OpenMP",
         },
     ]
@@ -1128,10 +1200,10 @@ def create_scaling_summary_table(benchmarks: Dict[str, Any]) -> pd.DataFrame:
         rows.append({
             "Architecture": "GPU Acceleration Engine",
             "Hardware / Scale": "NVIDIA RTX 4000 Ada (20 GB)",
-            "Runtime (ms)": f"{gpu['runtime_ms']:.2f}",
+            "Runtime (ms)": f"{gpu['runtime_ms']:,.2f}",
             "Self Speedup (Sp)": f"{gpu.get('speedup_vs_omp_peak', 4.37):.2f}× vs OMP",
             "Speedup vs Seq": f"{gpu.get('speedup_vs_seq', 36.84):.2f}×",
-            "Throughput (Mcells/s)": f"{gpu.get('throughput_mcells', 1683.2):.1f}",
+            "Throughput (Mcells/s)": f"{gpu.get('throughput_mcells', 1683.2):,.1f}",
             "Parallel Efficiency (Ep)": "100.0% (SoA)",
             "Key PDC Characteristic": "Massive SIMT throughput; SoA memory layout & atomicMin arbitration",
         })

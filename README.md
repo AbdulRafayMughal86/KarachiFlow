@@ -32,11 +32,11 @@ Because updating millions of cars over an entire hour requires tens of billions 
 
 <br/><br/>
 
-### Bottleneck Heatmap & Commuter Zones
+### Bottleneck Heatmap Overlay
 
-<img src="docs/screenshots/dashboard_bottleneck_heatmap_overlay.png" alt="KarachiFlow bottleneck heatmap and commuter zones" width="90%" />
+<img src="docs/screenshots/dashboard_bottleneck_heatmap_overlay.png" alt="KarachiFlow bottleneck heatmap overlay" width="90%" />
 
-<sub>Spatial heatmap and origin-destination zone overlays highlight congestion hotspots across Saddar, Karsaz, and Gulshan.</sub>
+<sub>Spatial density heatmap overlay highlights severe congestion hotspots across Saddar, Karsaz, and Gulshan.</sub>
 
 <br/><br/>
 
@@ -44,7 +44,7 @@ Because updating millions of cars over an entire hour requires tens of billions 
 
 <img src="docs/screenshots/benchmark_scaling_efficiency_overview.png" alt="KarachiFlow parallel speedup and efficiency charts" width="90%" />
 
-<sub>Interactive scaling charts compare speedup, parallel efficiency, GPU acceleration, and MPI communication overhead across worker counts.</sub>
+<sub>Interactive multi-tier analytics compare CPU strong scaling, parallel efficiency, GPU acceleration, and MS-MPI communication overhead across Tier 1, Tier 2, and Tier 3 benchmarks.</sub>
 
 <br/><br/>
 

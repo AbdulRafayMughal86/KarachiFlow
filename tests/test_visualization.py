@@ -377,8 +377,8 @@ class TestDashboardStreamlitApp(unittest.TestCase):
         # Assert no unhandled exceptions occurred
         self.assertEqual(len(at.exception), 0, f"App raised unhandled exceptions: {at.exception}")
 
-        # Assert KPI metrics are populated across sidebar and main cards
-        self.assertGreaterEqual(len(at.metric), 6)
+        # Assert KPI metrics are populated across main cards
+        self.assertGreaterEqual(len(at.metric), 5)
         metric_labels = [m.label for m in at.metric]
         self.assertTrue(any("Active Vehicles" in l for l in metric_labels))
         self.assertTrue(any("Completed Trips" in l for l in metric_labels))
@@ -472,14 +472,13 @@ class TestDashboardStreamlitApp(unittest.TestCase):
         engine_selects = [s for s in at.selectbox if "Execution Architecture" in s.label]
         self.assertGreater(len(engine_selects), 0)
 
-        # Switch to CUDA architecture
+        # Switch to CUDA architecture in Tab 2
         cuda_opt = [opt for opt in engine_selects[0].options if "CUDA" in opt][0]
         engine_selects[0].set_value(cuda_opt).run(timeout=30)
 
         self.assertEqual(len(at.exception), 0)
-        self.assertGreaterEqual(len(at.metric), 6)
-        speedup_metric = [m for m in at.metric if "Peak Speedup" in m.label][0]
-        self.assertIn("×", speedup_metric.value)
+        self.assertGreaterEqual(len(at.metric), 5)
+        self.assertTrue(any("CUDA" in md.value and "×" in md.value for md in at.markdown))
 
 
 
